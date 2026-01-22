@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>五星旋轉靶射擊遊戲</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* 全局背景設置 - 背景圖覆蓋整個畫面 */
+        body {
+            background-image: url('WALL.PNG');
+            background-size: cover;
+            background-position: center;
+            background-repeat: no-repeat;
+            background-attachment: fixed;
+            min-height: 100vh;
+        }
+        
+        canvas {
+            cursor: crosshair;
+            border-radius: 12px;
+            max-width: 100%;
+            height: auto;
+            background-color: transparent !important;
+        }
+        
+        /* 未命中搖動效果 */
+        .miss-effect {
+            animation: shake 0.3s ease-out;
+        }
+        
+        @keyframes shake {
+            0%, 100% { transform: translateX(0); }
+            25% { transform: translateX(-5px); }
+            75% { transform: translateX(5px); }
+        }
+        
+        /* 靶數提示彈出動畫 */
+        @keyframes flyUp {
+            0% { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+            100% { transform: translate(-50%, -150%) scale(1.5); opacity: 0; }
+        }
+        
+        /* 小巧的轉速控制樣式 */
+        .speed-control {
+            width: 100%;
+            max-width: 300px; /* 限制最大寬度，保持小巧 */
+            margin-bottom: 10px; /* 與畫布間距小 */
+            padding: 8px 12px;
+            background-color: rgba(0, 0, 0, 0.2);
+            border-radius: 8px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        
+        .speed-control label {
+            font-size: 12px; /* 小字體 */
+            color: white;
+            white-space: nowrap;
+        }
+        
+        .speed-control input {
+            flex: 1;
+            height: 6px; /* 細滑塊 */
+        }
+        
+        .speed-control span {
+            font-size: 12px; /* 小字體 */
+            color: white;
+            width: 20px;
+            text-align: center;
+        }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col items-center justify-center p-4">
+    <!-- 遊戲容器 - 半透明背景提升靶子可見度 -->
+    <div class="bg-black/20 rounded-xl p-6 shadow-2xl max-w-[700px] w-full flex flex-col items-center">
+        <!-- 小巧的轉速控制區域 -->
+        <div class="speed-control">
+            <label for="speedControl">轉速:</label>
+            <input type="range" id="speedControl" min="1" max="10" value="5"
+                class="w-full h-1.5 bg-gray-200 dark:bg-gray-700 rounded-lg appearance-none cursor-pointer">
+            <span id="speedValue">5</span>
+        </div>
+        
+        <!-- 遊戲畫布 -->
+        <canvas id="gameCanvas" width="650" height="650" class="mx-auto block"></canvas>
+    </div>
+
+    <script>
+        // 深色模式支持（兼容背景顯示）
+        if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            document.documentElement.classList.add('dark');
+        }
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', event => {
+            if (event.matches) {
+                document.documentElement.classList.add('dark');
+            } else {
+                document.documentElement.classList.remove('dark');
+            }
+        });
+
+        // 遊戲類（新增小巧轉速控制邏輯）
+        class StarTargetGame {
+            constructor() {
+                this.canvas = document.getElementById('gameCanvas');
+                this.ctx = this.canvas.getContext('2d');
+                this.centerX = this.canvas.width / 2;
+                this.centerY = this.canvas.height / 2;
+                
+                // 遊戲狀態（移除得分，只保留打掉靶數）
+                this.hits = 0; // 打掉的靶數
+                this.shots = 0; // 射擊次數
+                this.rotation = 0;
+                this.isPaused = false; // 固定為false，無法暫停
+                this.isRotating = false; // 是否正在旋轉
+                // 核心修改：降低基礎旋轉速度，從0.02改為0.005，讓最慢檔明顯變慢
+                this.baseSpeed = 0.005; // 基礎旋轉速度（原0.02）
+                this.speedMultiplier = 5; // 默認速度倍增器
+                
+                // 計時相關
+                this.startTime = null;
+                this.elapsedTime = 0;
+                this.timerInterval = null;
+                this.firstHit = false;
+                
+                // 靶子屬性（保留原放大20%的尺寸）
+                this.armLength = 192;
+                this.targetRadius = 72;
+                this.centerRadius = 42;
+                
+                // 靶子狀態
+                this.targets = [true, true, true, true, true];
+
+                // 存儲當前遊戲完成彈窗（用於ENTER鍵控制）
+                this.completeModal = null;
+                // 存儲ENTER鍵監聽函數（用於移除監聽）
+                this.enterKeyHandler = null;
+                
+                this.init();
+            }
+
+            init() {
+                this.bindEvents();
+                this.gameLoop();
+            }
+
+            bindEvents() {
+                // 僅保留畫布點擊射擊事件
+                this.canvas.addEventListener('click', (e) => {
+                    this.shoot(e);
+                });
+
+                // 綁定小巧的轉速控制事件
+                const speedControl = document.getElementById('speedControl');
+                const speedValue = document.getElementById('speedValue');
+                
+                speedControl.addEventListener('input', () => {
+                    this.speedMultiplier = parseInt(speedControl.value);
+                    speedValue.textContent = this.speedMultiplier;
+                });
+            }
+
+            shoot(e) {
+                this.shots++;
+                
+                const rect = this.canvas.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+
+                // 檢查是否命中任何一個白色靶子
+                const hitTarget = this.checkTargetHit(x, y);
+                if (hitTarget) {
+                    this.hits++; // 每命中一次，打掉一個靶
+                    
+                    // 如果是第一次命中，開始計時並啟動旋轉
+                    if (!this.firstHit) {
+                        this.firstHit = true;
+                        this.startTime = new Date().getTime() - this.elapsedTime;
+                        this.startTimer();
+                        this.startRotation();
+                    }
+                    
+                    // 讓被擊中的靶子掉落
+                    this.targets[hitTarget.targetIndex] = false;
+                    
+                    // 顯示打掉靶數的提示
+                    this.showHitEffect();
+                    
+                    // 檢查是否所有靶子都被打掉了
+                    if (this.targets.every(target => !target)) {
+                        this.stopTimer();
+                        setTimeout(() => {
+                            this.showGameComplete();
+                        }, 1000);
+                    }
+                } else {
+                    this.showMissEffect();
+                }
+            }
+
+            // 開始計時器
+            startTimer() {
+                if (this.timerInterval) clearInterval(this.timerInterval);
+                
+                this.timerInterval = setInterval(() => {
+                    this.elapsedTime = new Date().getTime() - this.startTime;
+                }, 10);
+            }
+
+            // 停止計時器
+            stopTimer() {
+                if (this.timerInterval) {
+                    clearInterval(this.timerInterval);
+                    this.timerInterval = null;
+                }
+            }
+
+            // 格式化時間顯示
+            formatTime(ms) {
+                return (ms / 1000).toFixed(1);
+            }
+
+            checkTargetHit(x, y) {
+                // 檢查是否命中任何一個還存在的白色圓形靶子
+                for (let i = 0; i < 5; i++) {
+                    if (!this.targets[i]) continue;
+                    
+                    const angle = (i * 2 * Math.PI) / 5 + this.rotation;
+                    const targetX = this.centerX + Math.cos(angle) * this.armLength;
+                    const targetY = this.centerY + Math.sin(angle) * this.armLength;
+                    
+                    const distance = Math.sqrt(
+                        Math.pow(x - targetX, 2) + Math.pow(y - targetY, 2)
+                    );
+                    
+                    if (distance <= this.targetRadius) {
+                        return { targetIndex: i, distance: distance };
+                    }
+                }
+                return null;
+            }
+
+            drawRotatingTarget() {
+                const ctx = this.ctx;
+                
+                // 繪製中心軸
+                ctx.fillStyle = document.documentElement.classList.contains('dark') ? '#4B5563' : '#374151';
+                ctx.beginPath();
+                ctx.arc(this.centerX, this.centerY, 24, 0, 2 * Math.PI);
+                ctx.fill();
+                
+                // 繪製五個臂和白色靶子
+                for (let i = 0; i < 5; i++) {
+                    const angle = (i * 2 * Math.PI) / 5 + this.rotation;
+                    const targetX = this.centerX + Math.cos(angle) * this.armLength;
+                    const targetY = this.centerY + Math.sin(angle) * this.armLength;
+                    
+                    // 繪製臂
+                    ctx.strokeStyle = document.documentElement.classList.contains('dark') ? '#6B7280' : '#4B5563';
+                    ctx.lineWidth = 12;
+                    ctx.beginPath();
+                    ctx.moveTo(this.centerX, this.centerY);
+                    ctx.lineTo(targetX, targetY);
+                    ctx.stroke();
+                    
+                    // 只繪製還存在的靶子
+                    if (this.targets[i]) {
+                        // 繪製白色圓形靶子
+                        ctx.fillStyle = '#FFFFFF';
+                        ctx.strokeStyle = '#E5E7EB';
+                        ctx.lineWidth = 3.6;
+                        ctx.beginPath();
+                        ctx.arc(targetX, targetY, this.targetRadius, 0, 2 * Math.PI);
+                        ctx.fill();
+                        ctx.stroke();
+                        
+                        // 繪製靶心
+                        ctx.fillStyle = '#DC2626';
+                        ctx.beginPath();
+                        ctx.arc(targetX, targetY, this.centerRadius, 0, 2 * Math.PI);
+                        ctx.fill();
+                        
+                        // 繪製中心小圓
+                        ctx.fillStyle = '#FFFFFF';
+                        ctx.beginPath();
+                        ctx.arc(targetX, targetY, 18, 0, 2 * Math.PI);
+                        ctx.fill();
+                        
+                        // 繪製最中心點
+                        ctx.fillStyle = '#DC2626';
+                        ctx.beginPath();
+                        ctx.arc(targetX, targetY, 7.2, 0, 2 * Math.PI);
+                        ctx.fill();
+                    }
+                }
+                
+                // 再次繪製中心軸（在臂的上方）
+                ctx.fillStyle = document.documentElement.classList.contains('dark') ? '#374151' : '#1F2937';
+                ctx.strokeStyle = document.documentElement.classList.contains('dark') ? '#6B7280' : '#4B5563';
+                ctx.lineWidth = 2.4;
+                ctx.beginPath();
+                ctx.arc(this.centerX, this.centerY, 24, 0, 2 * Math.PI);
+                ctx.fill();
+                ctx.stroke();
+            }
+
+            // 顯示打掉靶數的提示（替代原得分提示）
+            showHitEffect() {
+                const popup = document.createElement('div');
+                popup.className = 'fixed top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 text-2xl font-bold z-50 pointer-events-none text-green-400';
+                popup.textContent = `打掉 ${this.hits}/5 個靶`;
+                popup.style.animation = 'flyUp 1s ease-out forwards';
+                
+                document.body.appendChild(popup);
+                
+                setTimeout(() => {
+                    document.body.removeChild(popup);
+                }, 1000);
+            }
+
+            showMissEffect() {
+                const canvas = document.querySelector('#gameCanvas');
+                canvas.classList.add('miss-effect');
+                setTimeout(() => {
+                    canvas.classList.remove('miss-effect');
+                }, 300);
+            }
+
+            startRotation() {
+                if (!this.isRotating) {
+                    this.isRotating = true;
+                }
+            }
+
+            gameLoop() {
+                // 保持恒定旋轉速度（無暫停邏輯）
+                if (this.isRotating) {
+                    this.rotation += this.baseSpeed * this.speedMultiplier;
+                }
+                
+                this.draw();
+                requestAnimationFrame(() => this.gameLoop());
+            }
+
+            draw() {
+                const ctx = this.ctx;
+                // 清空畫布（透明背景）
+                ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+                
+                // 移除網格繪製
+                
+                // 繪製五星旋轉靶
+                this.drawRotatingTarget();
+            }
+
+            // 完成彈窗（只顯示打掉靶數、命中率、完成時間）
+            showGameComplete() {
+                const accuracy = this.shots > 0 ? Math.round((this.hits / this.shots) * 100) : 0;
+                const timeTaken = this.formatTime(this.elapsedTime);
+                
+                this.completeModal = document.createElement('div');
+                this.completeModal.className = 'fixed inset-0 bg-black/50 flex items-center justify-center z-50';
+                this.completeModal.innerHTML = `
+                    <div class="bg-white/90 dark:bg-gray-800/90 p-8 rounded-lg shadow-xl max-w-sm w-full mx-4 text-center">
+                        <div class="text-6xl mb-4">🎯</div>
+                        <h2 class="text-2xl font-bold text-gray-800 dark:text-white mb-2">恭喜完成！</h2>
+                        <p class="text-gray-600 dark:text-gray-300 mb-4">你打掉了所有5個靶子！</p>
+                        <div class="text-lg mb-6">
+                            <div class="text-green-600 font-bold">打掉靶數：${this.hits}/5</div>
+                            <div class="text-blue-600">命中率：${accuracy}%</div>
+                            <div class="text-orange-600">完成時間：${timeTaken}秒</div>
+                        </div>
+                        <button class="px-6 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors" id="restartBtn">再玩一次</button>
+                        <p class="mt-4 text-sm text-gray-500 dark:text-gray-400">按 ENTER 鍵也可以再玩一次</p>
+                    </div>
+                `;
+                document.body.appendChild(this.completeModal);
+
+                // 綁定按鈕點擊事件（再玩一次）
+                const restartBtn = this.completeModal.querySelector('#restartBtn');
+                restartBtn.addEventListener('click', () => {
+                    this.handleRestart();
+                });
+
+                // 定義ENTER鍵處理函數
+                this.enterKeyHandler = (e) => {
+                    // 判斷是否按了ENTER鍵（keyCode 13 或 key === 'Enter'）
+                    if (e.keyCode === 13 || e.key === 'Enter') {
+                        this.handleRestart();
+                    }
+                };
+
+                // 添加ENTER鍵監聽
+                document.addEventListener('keydown', this.enterKeyHandler);
+            }
+
+            // 處理再玩一次的邏輯（封裝便於重複調用）
+            handleRestart() {
+                // 移除完成彈窗
+                if (this.completeModal && this.completeModal.parentNode) {
+                    document.body.removeChild(this.completeModal);
+                }
+                // 移除ENTER鍵監聽
+                if (this.enterKeyHandler) {
+                    document.removeEventListener('keydown', this.enterKeyHandler);
+                    this.enterKeyHandler = null;
+                }
+                // 重置遊戲狀態（保留轉速）
+                this.restart();
+            }
+
+            // 重新開始方法（供完成彈窗使用）- 保留轉速設置
+            restart() {
+                this.hits = 0;
+                this.shots = 0;
+                this.rotation = 0;
+                this.isRotating = false;
+                this.firstHit = false;
+                this.startTime = null;
+                this.elapsedTime = 0;
+                this.stopTimer();
+                
+                // 移除：不再重置轉速控制，保留上一回合的設置
+                // document.getElementById('speedControl').value = 5;
+                // document.getElementById('speedValue').textContent = 5;
+                // this.speedMultiplier = 5;
+                
+                // 重置所有靶子
+                this.targets = [true, true, true, true, true];
+                // 重置彈窗引用
+                this.completeModal = null;
+            }
+        }
+
+        // 啟動遊戲
+        const game = new StarTargetGame();
+    </script>
+</body>
+</html>
